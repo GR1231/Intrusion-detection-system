@@ -30,6 +30,8 @@ warnings.filterwarnings("ignore", category=RuntimeWarning)
 DATASET_DIR = Path("Bemeneti-adathalmaz")
 OUTPUT_DIR = Path("tanulas_eredmenyek")
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+PICTURE_OUTPUT_DIR = OUTPUT_DIR / "modell_kepek"
+PICTURE_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 TEST_SIZE = 0.20
 RANDOM_STATE = 42
 
@@ -259,7 +261,7 @@ def train_and_evaluate(models, X_train, X_test, y_train, y_test):
         plt.tight_layout()
 
         filename = name.lower().replace(" ", "_")
-        plt.savefig(OUTPUT_DIR / f"konfuzios_matrix_{filename}.png", dpi=150)
+        plt.savefig(PICTURE_OUTPUT_DIR / f"konfuzios_matrix_{filename}.png", dpi=150)
         plt.close()
 
     results_df = pd.DataFrame(results)
@@ -306,7 +308,7 @@ def compare_models(results_df):
         ax.bar_label(container, fmt="%.3f", padding=3)
 
     plt.tight_layout()
-    plt.savefig(OUTPUT_DIR / "modell_helyesseg_hasonl.png", dpi=150)
+    plt.savefig(PICTURE_OUTPUT_DIR / "modell_helyesseg_hasonl.png", dpi=150)
     plt.close()
 
 
@@ -351,7 +353,7 @@ def main():
     )
 
     compare_models(results)
-    #save_models(trained_models)
+    save_models(trained_models)
 
     print("\nProgram befejezve.")
 

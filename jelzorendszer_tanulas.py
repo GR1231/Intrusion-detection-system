@@ -186,7 +186,6 @@ def compare_models(results_df):
     ax.set_ylim(0, 1)
     ax.set_ylabel("F1-score")
     ax.set_xlabel("Modell")
-    ax.set_title("Modellek F1-score alapjan")
     for container in ax.containers:
         ax.bar_label(container, fmt="%.3f", padding=3)
     plt.tight_layout()

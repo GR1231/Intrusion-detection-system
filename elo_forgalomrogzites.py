@@ -6,6 +6,7 @@ import os
 import shutil
 import sys
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -31,6 +32,10 @@ def require_root() -> None:
     os.execvp(sudo, [sudo, sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
 
 
+def has_capture_privileges() -> bool:
+    return not hasattr(os, "geteuid") or os.geteuid() == 0
+
+
 def get_interface_state(interface: str) -> str:
     try:
         return "up" if resolve_iface(interface).is_valid() else "down"
@@ -46,6 +51,16 @@ def list_interfaces() -> list[str]:
         raise RuntimeError("A Scapy nem talált hálózati interfészt.")
 
     return interfaces
+
+
+def list_interface_choices() -> list[tuple[str, str]]:
+    choices = []
+    for name in list_interfaces():
+        interface = resolve_iface(name)
+        network_name = interface.network_name
+        description = interface.description or interface.name or network_name
+        choices.append((f"{description} ({network_name})", network_name))
+    return choices
 
 
 def choose_interface(interfaces: list[str]) -> str:
@@ -112,7 +127,54 @@ def choose_capture_duration() -> int:
 
 
 def run_capture(interface: str, output_file: Path, duration_minutes: int) -> int:
-    #A Python API-t használja, elkerülve a CICFlowMeter CLI hibás mezőparaméter-átadását.
+    stop_event = threading.Event()
+    manual_stop = threading.Event()
+
+    def wait_for_manual_stop() -> None:
+        try:
+            input()
+        except EOFError:
+            return
+        manual_stop.set()
+        stop_event.set()
+
+    print("\nValós idejű forgalomgyűjtés elindult.")
+    print(f"Interfész : {interface}")
+    print(f"CSV fájl  : {output_file}")
+    print(
+        f"Automatikus leállítás: {duration_minutes} perc múlva. "
+        "Korábbi leállítás: Enter vagy Ctrl+C.\n"
+    )
+    stop_input = threading.Thread(target=wait_for_manual_stop, daemon=True)
+    stop_input.start()
+
+    try:
+        timer_expired = capture_flows(
+            interface, output_file, duration_minutes, stop_event
+        )
+    except KeyboardInterrupt:
+        print("\nLeállítási kérés érkezett.")
+        return 130
+
+    if timer_expired:
+        print("A beállított idő letelt; a forgalomgyűjtés leállt.")
+        return 0
+
+    if manual_stop.is_set():
+        print("A forgalomgyűjtés kézzel leállítva.")
+        return 130
+    return 0
+
+
+def capture_flows(
+    interface: str,
+    output_file: Path,
+    duration_minutes: int,
+    stop_event: threading.Event,
+) -> bool:
+    if duration_minutes <= 0:
+        raise ValueError("A gyűjtési időnek pozitívnak kell lennie.")
+
     sniffer, session = create_sniffer(
         input_file=None,
         input_interface=interface,
@@ -123,52 +185,20 @@ def run_capture(interface: str, output_file: Path, duration_minutes: int) -> int
         verbose=False,
     )
 
-    print("\nValós idejű forgalomgyűjtés elindult.")
-    print(f"Interfész : {interface}")
-    print(f"CSV fájl  : {output_file}")
-    print(
-        f"Automatikus leállítás: {duration_minutes} perc múlva. "
-        "Korábbi leállítás: Enter vagy Ctrl+C.\n"
-    )
-
-    stop_event = threading.Event()
-    timer_expired = threading.Event()
-    manual_stop = threading.Event()
-    interrupted = threading.Event()
     sniffer_started = False
-    timer = None
-
-    def stop_after_timer() -> None:
-        timer_expired.set()
-        stop_event.set()
-
-    def wait_for_manual_stop() -> None:
-        try:
-            input()
-        except EOFError:
-            return
-        manual_stop.set()
-        stop_event.set()
+    timer_expired = False
 
     try:
         sniffer.start()
         sniffer_started = True
-        timer = threading.Timer(duration_minutes * 60, stop_after_timer)
-        timer.daemon = True
-        timer.start()
-
-        stop_input = threading.Thread(target=wait_for_manual_stop, daemon=True)
-        stop_input.start()
-
-        while sniffer.running and not stop_event.wait(0.25):
-            pass
-    except KeyboardInterrupt:
-        print("\nLeállítási kérés érkezett.")
-        interrupted.set()
+        deadline = time.monotonic() + duration_minutes * 60
+        while sniffer.running and not stop_event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timer_expired = True
+                break
+            stop_event.wait(min(remaining, 0.25))
     finally:
-        stop_event.set()
-        if timer is not None:
-            timer.cancel()
         try:
             if sniffer_started and sniffer.running:
                 sniffer.stop()
@@ -180,13 +210,7 @@ def run_capture(interface: str, output_file: Path, duration_minutes: int) -> int
                 session._gc_thread.join(timeout=2.0)
             session.flush_flows()
 
-    if timer_expired.is_set():
-        print("A beállított idő letelt; a forgalomgyűjtés leállt.")
-        return 0
-
-    if manual_stop.is_set():
-        print("A forgalomgyűjtés kézzel leállítva.")
-    return 130 if manual_stop.is_set() or interrupted.is_set() else 0
+    return timer_expired
 
 
 def main() -> int:

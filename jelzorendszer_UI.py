@@ -10,8 +10,18 @@ import pandas as pd
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
+from elo_forgalomrogzites import (
+    has_capture_privileges,
+    list_interface_choices,
+)
+from jelzorendszer_felismeres import (
+    format_detection_summary,
+    run_detection,
+    save_predictions,
+)
+from jelzorendszer_valosideju import run_realtime_monitor
+
 BASE_DIR = Path(__file__).resolve().parent
-DETECTION_SCRIPT = BASE_DIR / "jelzorendszer_felismeres.py"
 LEARNING_SCRIPT = BASE_DIR / "jelzorendszer_tanulas.py"
 
 
@@ -31,12 +41,13 @@ def load_module(module_name: str, file_path: Path):
 
 class QueueWriter:
     """A háttérszál standard kimenetét biztonságosan továbbítja a Tkinternek."""
-    def __init__(self, output_queue):
+    def __init__(self, output_queue, event="log"):
         self.output_queue = output_queue
+        self.event = event
 
     def write(self, text):
         if text:
-            self.output_queue.put(("log", text))
+            self.output_queue.put((self.event, text))
 
     def flush(self):
         pass
@@ -55,6 +66,14 @@ class IDSApplication(tk.Tk):
         self.selected_detection_model = tk.StringVar()
         self.learning_images = []
         self._image_refs = []
+        self.realtime_running = False
+        self.realtime_stop_event = threading.Event()
+        self.realtime_thread = None
+        self.realtime_interface_var = tk.StringVar()
+        self.realtime_duration_var = tk.StringVar(value="2")
+        self.realtime_status_var = tk.StringVar(value="Leállítva.")
+        self.realtime_summary_var = tk.StringVar(value="Még nincs értékelési eredmény.")
+        self.realtime_interface_map = {}
 
         self._configure_style()
         self._build_interface()
@@ -83,13 +102,16 @@ class IDSApplication(tk.Tk):
 
         self.notebook = ttk.Notebook(self)
         self.notebook.pack(fill="both", expand=True, padx=14, pady=(0, 12))
+        self.realtime_tab = ttk.Frame(self.notebook, padding=12)
         self.detection_tab = ttk.Frame(self.notebook, padding=12)
         self.learning_tab = ttk.Frame(self.notebook, padding=12)
+        self.notebook.add(self.realtime_tab, text="  Valós idejű gyűjtés  ")
         self.notebook.add(self.detection_tab, text="  Észlelés  ")
         self.notebook.add(self.learning_tab, text="  Tanulás  ")
 
         self._build_detection_tab()
         self._build_learning_tab()
+        self._build_realtime_tab()
 
         self.status_var = tk.StringVar(value="Készen áll.")
         ttk.Label(self, textvariable=self.status_var, relief="sunken", anchor="w", padding=5).pack(fill="x", side="bottom")
@@ -98,49 +120,16 @@ class IDSApplication(tk.Tk):
     def _build_detection_tab(self):
         tab = self.detection_tab
 
-        config = ttk.LabelFrame(tab, text="Észlelési beállítások", padding=10)
+        config = ttk.LabelFrame(
+            tab, text="Korábban elmentett CSV értékelése", padding=10
+        )
         config.pack(fill="x")
 
-        self.csv_var = tk.StringVar(value=str(BASE_DIR / "captured_traffic" / "live_capture_20261216_200539.csv"))
+        self.csv_var = tk.StringVar()
 
-        # CSV kiválasztása
         self._file_row(config, 0, "Forgalmi CSV:", self.csv_var, self._browse_csv)
-
-        # Modellek kiválasztása
-        ttk.Label(config, text="Használandó modellek:").grid(row=1, column=0, sticky="nw", pady=6)
-
-        choices = ttk.Frame(config)
-        choices.grid(row=1, column=1, sticky="w", pady=6)
-
-        self.detection_model_vars = {
-            "naive_bayes": tk.BooleanVar(value=False),
-            "decision_tree": tk.BooleanVar(value=False),
-            "random_forest": tk.BooleanVar(value=True),
-        }
-
-        model_labels = {
-            "naive_bayes": "Naive Bayes",
-            "decision_tree": "Decision Tree",
-            "random_forest": "Random Forest",
-        }
-
-        for name, variable in self.detection_model_vars.items():
-            ttk.Checkbutton(choices, text=model_labels[name], variable=variable).pack(side="left", padx=(0, 12))
-
-        # Összes modell kiválasztása
-        ttk.Button(choices, text="Összes kiválasztása",
-                   command=lambda: 
-                   [variable.set(True)
-                    for variable in self.detection_model_vars.values()]).pack(side="left", padx=5)
-
-        # Összes modell kijelölésének törlése
-        ttk.Button(choices, text="Kijelölés törlése",
-            command=lambda: [
-                variable.set(False)
-                for variable in self.detection_model_vars.values()]).pack(side="left", padx=5)
-
         ttk.Button(config, text="Észlelés indítása", style="Action.TButton", command=self.start_detection
-                    ).grid(row=2, column=1, sticky="w", pady=8)
+                    ).grid(row=1, column=1, sticky="w", pady=8)
 
         # Összesítés
         summary = ttk.LabelFrame(
@@ -218,6 +207,248 @@ class IDSApplication(tk.Tk):
         table_wrap.rowconfigure(0, weight=1)
         table_wrap.columnconfigure(0, weight=1)
 
+
+    def _build_realtime_tab(self):
+        #Felület az időszakos, automatikusan értékelt élő forgalomgyűjtéshez.
+        tab = self.realtime_tab
+
+        config = ttk.LabelFrame(tab, text="Valós idejű gyűjtés beállításai", padding=10)
+        config.pack(fill="x")
+
+        ttk.Label(config, text="Hálózati interfész:").grid(
+            row=0, column=0, sticky="w", padx=(0, 8), pady=5
+        )
+        self.realtime_interface_box = ttk.Combobox(
+            config, textvariable=self.realtime_interface_var,
+            state="readonly", width=42
+        )
+        self.realtime_interface_box.grid(row=0, column=1, sticky="w", pady=5)
+        ttk.Button(
+            config, text="Interfészek frissítése",
+            command=self._refresh_realtime_interfaces
+        ).grid(row=0, column=2, padx=(8, 0), pady=5)
+
+        ttk.Label(config, text="Értékeléshez használt modellek:").grid(
+            row=1, column=0, sticky="nw", padx=(0, 8), pady=5
+        )
+        model_choices = ttk.Frame(config)
+        model_choices.grid(row=1, column=1, columnspan=2, sticky="w", pady=5)
+        self.model_vars = {
+            "naive_bayes": tk.BooleanVar(value=False),
+            "decision_tree": tk.BooleanVar(value=False),
+            "random_forest": tk.BooleanVar(value=True),
+        }
+        model_labels = {
+            "naive_bayes": "Naive Bayes",
+            "decision_tree": "Decision Tree",
+            "random_forest": "Random Forest",
+        }
+        for name, variable in self.model_vars.items():
+            ttk.Checkbutton(
+                model_choices, text=model_labels[name], variable=variable
+            ).pack(side="left", padx=(0, 12))
+        ttk.Button(
+            model_choices, text="Összes kiválasztása",
+            command=lambda: [variable.set(True) for variable in self.model_vars.values()]
+        ).pack(side="left", padx=5)
+        ttk.Button(
+            model_choices, text="Kijelölés törlése",
+            command=lambda: [variable.set(False) for variable in self.model_vars.values()]
+        ).pack(side="left", padx=5)
+
+        ttk.Label(config, text="Egy gyűjtési szakasz hossza (perc):").grid(
+            row=2, column=0, sticky="w", padx=(0, 8), pady=5
+        )
+        ttk.Spinbox(
+            config, from_=1, to=1440, increment=1,
+            textvariable=self.realtime_duration_var, width=8
+        ).grid(row=2, column=1, sticky="w", pady=5)
+
+        buttons = ttk.Frame(tab)
+        buttons.pack(fill="x", pady=(10, 8))
+        self.realtime_start_button = ttk.Button(
+            buttons, text="▶  Start", style="Action.TButton",
+            command=self.start_realtime
+        )
+        self.realtime_start_button.pack(side="left")
+        self.realtime_stop_button = ttk.Button(
+            buttons, text="■  Stop", style="Action.TButton",
+            command=self.stop_realtime, state="disabled"
+        )
+        self.realtime_stop_button.pack(side="left", padx=(8, 0))
+
+        status = ttk.LabelFrame(tab, text="Állapot", padding=9)
+        status.pack(fill="x", pady=(0, 8))
+        ttk.Label(status, textvariable=self.realtime_status_var).pack(anchor="w")
+        ttk.Label(
+            status, textvariable=self.realtime_summary_var,
+            wraplength=950, justify="left"
+        ).pack(anchor="w", pady=(5, 0))
+
+        log_frame = ttk.LabelFrame(tab, text="Valós idejű napló", padding=8)
+        log_frame.pack(fill="both", expand=True)
+        log_wrap = ttk.Frame(log_frame)
+        log_wrap.pack(fill="both", expand=True)
+        self.realtime_log = tk.Text(
+            log_wrap, wrap="word", height=14, state="disabled",
+            font=("Consolas", 9), background="#101820", foreground="#e7edf2"
+        )
+        scroll = ttk.Scrollbar(log_wrap, command=self.realtime_log.yview)
+        self.realtime_log.configure(yscrollcommand=scroll.set)
+        self.realtime_log.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+
+        self._refresh_realtime_interfaces()
+
+    def _refresh_realtime_interfaces(self):
+        #Frissíti a felületen megjelenített hálózati interfészeket.
+        try:
+            choices = list_interface_choices()
+            self.realtime_interface_map = dict(choices)
+            display_values = [label for label, _ in choices]
+
+            self.realtime_interface_box["values"] = display_values
+            if display_values:
+                current = self.realtime_interface_var.get()
+                self.realtime_interface_var.set(
+                    current if current in self.realtime_interface_map else display_values[0]
+                )
+                self._append_log(
+                    f"Talált hálózati interfészek: {', '.join(display_values)}\n\n"
+                )
+            else:
+                self.realtime_interface_var.set("")
+                self._append_log("Nem található hálózati interfész.\n")
+        except Exception as error:
+            self.realtime_interface_box["values"] = []
+            self.realtime_interface_var.set("")
+            self._append_log(
+                "Az interfészek lekérése nem sikerült. "
+                "Ellenőrizze a Scapy és a CICFlowMeter telepítését.\n"
+                f"Részletek: {error}\n"
+            )
+
+    def start_realtime(self):
+        if self.realtime_running:
+            return
+        if self.busy:
+            messagebox.showwarning(
+                "Folyamatban",
+                "Várja meg a jelenlegi művelet befejezését."
+            )
+            return
+
+        interface_label = self.realtime_interface_var.get()
+        interface = self.realtime_interface_map.get(interface_label)
+        if not interface:
+            messagebox.showwarning(
+                "Nincs interfész",
+                "Válassza ki egy hálózati interfészt, vagy frissítse a listát."
+            )
+            return
+
+        try:
+            duration_minutes = int(self.realtime_duration_var.get())
+            if not 1 <= duration_minutes <= 1440:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror(
+                "Hibás időtartam",
+                "A gyűjtési idő 1 és 1440 perc közötti egész szám legyen."
+            )
+            return
+
+        selected_models = [
+            name for name, variable in self.model_vars.items()
+            if variable.get()
+        ]
+        if not selected_models:
+            messagebox.showwarning(
+                "Nincs modell kiválasztva",
+                "A valós idejű értékeléshez válasszon ki legalább egy modellt "
+                "a Valós idejű gyűjtés fülön."
+            )
+            return
+
+        model_dir = BASE_DIR / "tanulas_eredmenyek"
+        model_paths = {
+            name: model_dir / f"{name}.joblib" for name in selected_models
+        }
+        missing = [str(path) for path in model_paths.values() if not path.is_file()]
+        if missing:
+            messagebox.showerror(
+                "Hiányzó modell",
+                "A következő modellfájlok nem találhatók:\n\n" + "\n".join(missing)
+            )
+            return
+
+        if not has_capture_privileges():
+            messagebox.showerror(
+                "Root jogosultság szükséges",
+                "Az élő hálózati rögzítéshez rendszergazdai jogosultság kell.\n\n"
+                "Indítsa a teljes GUI-t például így:\n"
+                "sudo python3 jelzorendszer_UI.py"
+            )
+            return
+
+        self.realtime_stop_event.clear()
+        self.realtime_running = True
+        self.realtime_start_button.configure(state="disabled")
+        self.realtime_stop_button.configure(state="normal")
+        self.realtime_interface_box.configure(state="disabled")
+        self.realtime_status_var.set(
+            f"Indítás... | Interfész: {interface} | Szakasz: {duration_minutes} perc"
+        )
+        self.realtime_summary_var.set("Az első gyűjtési szakasz folyamatban van.")
+        self._append_realtime_log(
+            f"\n{'=' * 68}\n"
+            f"Élő gyűjtés elindítása | interfész: {interface} | "
+            f"szakasz: {duration_minutes} perc | modellek: {', '.join(selected_models)}\n"
+        )
+
+        self.realtime_thread = threading.Thread(
+            target=self._realtime_worker,
+            args=(interface, duration_minutes, model_paths),
+            daemon=True
+        )
+        self.realtime_thread.start()
+
+    def stop_realtime(self):
+        if self.realtime_running:
+            self.realtime_status_var.set("Leállítás folyamatban... az aktuális CSV lezárása és értékelése.")
+            self.realtime_stop_event.set()
+            self.realtime_stop_button.configure(state="disabled")
+            self._append_realtime_log("\nStop kérés érkezett.\n")
+
+    def _realtime_worker(self, interface, duration_minutes, model_paths):
+        # Backend és GUI-események közötti kapcsolat.
+        import contextlib
+
+        writer = QueueWriter(self.events, event="rt_log")
+        try:
+            with contextlib.redirect_stdout(writer), contextlib.redirect_stderr(writer):
+                run_realtime_monitor(
+                    interface=interface,
+                    duration_minutes=duration_minutes,
+                    model_paths=model_paths,
+                    stop_event=self.realtime_stop_event,
+                    publish=self.events.put,
+                    output_dir=BASE_DIR / "captured_traffic",
+                )
+        except Exception:
+            self.events.put((
+                "rt_log",
+                "\nHIBA a valós idejű gyűjtésben:\n" + traceback.format_exc() + "\n"
+            ))
+            self.events.put(("rt_status", "Hiba történt - a gyűjtés leállt."))
+        finally:
+            self.events.put(("rt_finished", None))
+
+    def _append_realtime_log(self, text):
+        self.realtime_log.configure(state="normal")
+        self.realtime_log.insert("end", text)
+        self.realtime_log.see("end")
+        self.realtime_log.configure(state="disabled")
 
     def _build_learning_tab(self):
         tab = self.learning_tab
@@ -300,31 +531,39 @@ class IDSApplication(tk.Tk):
         if message:
             self.status_var.set(message)
 
-    def _run_background(self, task, description):
-        if self.busy:
+    def _run_background(self, task, description, log_event="log"):
+        if self.busy or self.realtime_running:
             messagebox.showwarning("Folyamatban", "Már fut egy művelet. Várd meg a befejezését.")
             return
         self._set_busy(True, description)
-        self.events.put(("log", f"\n{'=' * 68}\n{description}\n"))
-        thread = threading.Thread(target=self._worker, args=(task,), daemon=True)
+        self.events.put((log_event, f"\n{'=' * 68}\n{description}\n"))
+        thread = threading.Thread(
+            target=self._worker, args=(task, log_event), daemon=True
+        )
         thread.start()
 
-    def _worker(self, task):
+    def _worker(self, task, log_event="log"):
         import contextlib
-        import sys
-        writer = QueueWriter(self.events)
+        writer = QueueWriter(self.events, event=log_event)
         try:
             with contextlib.redirect_stdout(writer), contextlib.redirect_stderr(writer):
                 result = task()
             self.events.put(("success", result))
         except Exception:
-            self.events.put(("error", traceback.format_exc()))
+            self.events.put(("error", (log_event, traceback.format_exc())))
         finally:
             self.events.put(("finished", None))
 
     
     def start_detection(self):
-        csv_path = Path(self.csv_var.get()).expanduser()
+        csv_value = self.csv_var.get().strip()
+        if not csv_value:
+            messagebox.showwarning(
+                "Nincs CSV kiválasztva",
+                "Válasszon ki egy korábban elmentett CSV-fájlt."
+            )
+            return
+        csv_path = Path(csv_value).expanduser()
 
         if not csv_path.is_file():
             messagebox.showerror(
@@ -332,9 +571,15 @@ class IDSApplication(tk.Tk):
                 f"A CSV fájl nem található:\n{csv_path}"
             )
             return
+        if csv_path.suffix.lower() != ".csv":
+            messagebox.showerror(
+                "Hibás fájltípus",
+                "Az észleléshez CSV-fájlt válasszon."
+            )
+            return
 
         selected_models = [
-            name for name, variable in self.detection_model_vars.items()
+            name for name, variable in self.model_vars.items()
             if variable.get()
         ]
 
@@ -366,45 +611,11 @@ class IDSApplication(tk.Tk):
             return
 
         def task():
-            detector = load_module(
-                "ids_detection_module",
-                DETECTION_SCRIPT
+            results, failed = run_detection(
+                csv_path,
+                model_paths,
+                log=lambda text: self.events.put(("log", text)),
             )
-
-            # A CSV-t csak egyszer töltjük be.
-            df = detector.load_traffic(csv_path)
-
-            results = {}
-            failed = []
-
-            for name, model_path in model_paths.items():
-                try:
-                    print(f"\n{'=' * 50}")
-                    print(f"{name} modell futtatása...")
-
-                    result = detector.predict_traffic(
-                        name,
-                        model_path,
-                        df,
-                        csv_path
-                    )
-
-                    results[name] = result
-
-                    attacks = (
-                        result["Predicted_Label"] == "ATTACK"
-                    ).sum()
-
-                    benign = (
-                        result["Predicted_Label"] == "BENIGN"
-                    ).sum()
-
-                    print(f"Normál forgalom: {benign:,}")
-                    print(f"Támadások: {attacks:,}")
-
-                except Exception as error:
-                    failed.append((name, str(error)))
-                    print(f"HIBA ({name}): {error}")
 
             if not results:
                 raise RuntimeError(
@@ -466,6 +677,17 @@ class IDSApplication(tk.Tk):
                 event, payload = self.events.get_nowait()
                 if event == "log":
                     self._append_log(payload)
+                elif event == "rt_log":
+                    self._append_realtime_log(payload)
+                elif event == "rt_status":
+                    self.realtime_status_var.set(payload)
+                elif event == "rt_summary":
+                    self.realtime_summary_var.set(payload)
+                elif event == "rt_finished":
+                    self.realtime_running = False
+                    self.realtime_start_button.configure(state="normal")
+                    self.realtime_stop_button.configure(state="disabled")
+                    self.realtime_interface_box.configure(state="readonly")
                 elif event == "detection_result":
                     results, failed = payload
 
@@ -477,32 +699,9 @@ class IDSApplication(tk.Tk):
 
                     self.selected_detection_model.set(model_names[0])
 
-                    summary_parts = []
-
-                    for name, result in results.items():
-                        attacks = (
-                            result["Predicted_Label"] == "ATTACK"
-                        ).sum()
-
-                        benign = (
-                            result["Predicted_Label"] == "BENIGN"
-                        ).sum()
-
-                        rate = attacks / len(result) * 100
-
-                        summary_parts.append(
-                            f"{name}: {attacks:,} támadás, "
-                            f"{benign:,} normál ({rate:.2f}%)"
-                        )
-
-                    summary = " | ".join(summary_parts)
-
-                    if failed:
-                        summary += " | Hibák: " + ", ".join(
-                            name for name, error in failed
-                        )
-
-                    self.det_summary.set(summary)
+                    self.det_summary.set(
+                        format_detection_summary(results, failed)
+                    )
 
                     self._refresh_detection_table()
                 elif event == "learning_result":
@@ -511,9 +710,12 @@ class IDSApplication(tk.Tk):
                 elif event == "success":
                     self.status_var.set(str(payload))
                 elif event == "error":
-                    self._append_log("\nHIBA:\n" + payload)
+                    _, error_text = payload
+                    self._append_log("\nHIBA:\n" + error_text)
                     self.status_var.set("A művelet hibával leállt.")
-                    messagebox.showerror("Futtatási hiba", payload[-3500:])
+                    messagebox.showerror(
+                        "Futtatási hiba", error_text[-3500:]
+                    )
                 elif event == "finished":
                     self._set_busy(False)
         except queue.Empty:
@@ -526,7 +728,6 @@ class IDSApplication(tk.Tk):
         self.log_text.see("end")
         self.log_text.configure(state="disabled")
 
-    
     def _refresh_detection_table(self):
         for item in self.det_tree.get_children():
             self.det_tree.delete(item)
@@ -614,8 +815,9 @@ class IDSApplication(tk.Tk):
 
         if path:
             try:
-                self.detection_results[model_name].to_csv(
-                    path, index=False
+                save_predictions(
+                    self.detection_results[model_name],
+                    Path(path),
                 )
 
                 messagebox.showinfo(

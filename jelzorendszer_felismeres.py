@@ -1,17 +1,15 @@
 #CICFlowMeter-alapu halozati forgalom osztalyozasa mentett modellekkel.
 from pathlib import Path
+from typing import Callable, Mapping, Optional
 import joblib
 import numpy as np
 import pandas as pd
 
-INPUT_DIR = Path("captured_traffic/live_capture_20261216_200539.csv")
-DEFAULT_MODEL_DIR = Path("tanulas_eredmenyek")
+BASE_DIR = Path(__file__).resolve().parent
+CAPTURE_DIR = BASE_DIR / "captured_traffic"
+INPUT_DIR = CAPTURE_DIR / "flows.csv"
 OUTPUT_DIR = Path("forgalom_osztalyozas")
-MODEL_FILES = {
-    "naive_bayes": "naive_bayes.joblib",
-    "decision_tree": "decision_tree.joblib",
-    "random_forest": "random_forest.joblib",
-}
+LogCallback = Callable[[str], None]
 
 # A tanitasi adathalmaz CICFlowMeter-oszlopnevei es a csomagfigyelo
 # altal eloallitott rovid oszlopnevek kozotti megfeleltetes.
@@ -99,43 +97,31 @@ FEATURE_MAPPING = {
 }
 
 
-def clean_path(value):
-    return Path(value.strip().strip('"').strip("'")).expanduser()
+def _log(log: Optional[LogCallback], message: str) -> None:
+    if log is not None:
+        log(message)
 
 
-def prompt_existing_file(prompt, default=None, extensions=None):
-    while True:
-        suffix = f" [{default}]" if default is not None else ""
-        value = input(f"{prompt}{suffix}: ").strip()
-        if not value and default is not None:
-            path = Path(default).expanduser()
-        elif not value:
-            print("A fajl eleresi utja nem lehet ures.")
-            continue
-        else:
-            path = clean_path(value)
-        if not path.is_file():
-            print(f"A fajl nem talalhato: {path.resolve()}")
-            continue
-        if extensions and path.suffix.lower() not in extensions:
-            print(f"Nem megfelelo fajlkiterjesztes. Elfogadott: {', '.join(extensions)}")
-            continue
-        return path
+def default_input_path() -> Path:
+    captures = list(CAPTURE_DIR.glob("live_capture_*.csv"))
+    if not captures:
+        return INPUT_DIR
+    return max(captures, key=lambda path: path.stat().st_mtime)
 
 
-def load_traffic(file_path):
-    print(f"\nForgalmi adatok betoltese: {file_path}")
+def load_traffic(file_path: Path, log: Optional[LogCallback] = None):
+    _log(log, f"\nForgalmi adatok betöltése: {file_path}\n")
     df = pd.read_csv(file_path, low_memory=False, encoding="utf-8-sig")
     df.columns = [str(c).strip().lstrip("\ufeff") for c in df.columns]
     df = df.loc[:, ~df.columns.duplicated()].copy()
     if df.empty:
         raise ValueError("A bemeneti CSV nem tartalmaz adatokat.")
-    print(f"Betoltott forgalmi mintak: {len(df):,}")
-    print(f"Bemeneti oszlopok: {len(df.columns)}")
+    _log(log, f"Betöltött forgalmi minták: {len(df):,}\n")
+    _log(log, f"Bemeneti oszlopok: {len(df.columns)}\n")
     return df
 
 
-def prepare_features(df, model):
+def prepare_features(df, model, log: Optional[LogCallback] = None):
     #A modell altal vart CICFlowMeter-neveket a csomagfigyelo oszlopaihoz illeszti.
     expected = getattr(model, "feature_names_in_", None)
     if expected is None:
@@ -183,16 +169,17 @@ def prepare_features(df, model):
     X = X.replace([np.inf, -np.inf], np.nan)
     all_missing = X.columns[X.isna().all()].tolist()
     if all_missing:
-        print(
+        _log(
+            log,
             f"Figyelem: {len(all_missing)} jellemzo minden erteke hianyzik; "
-            "az imputer kezeli oket."
+            "az imputer kezeli őket.\n",
         )
-    print(f"Sikeresen illesztett jellemzok: {X.shape[1]}")
+    _log(log, f"Sikeresen illesztett jellemzők: {X.shape[1]}\n")
     return X
 
 
-def load_model(model_path):
-    print(f"Modell betoltese: {model_path}")
+def load_model(model_path: Path, log: Optional[LogCallback] = None):
+    _log(log, f"Modell betöltése: {model_path}\n")
     model = joblib.load(model_path)
     classes = getattr(model, "classes_", None)
     if classes is None or not {0, 1}.issubset(set(classes)):
@@ -200,10 +187,15 @@ def load_model(model_path):
     return model
 
 
-def predict_traffic(model_name, model_path, df, input_path):
-    model = load_model(model_path)
-    X = prepare_features(df, model)
-    print(f"\n{model_name} osztalyozas...")
+def predict_traffic(
+    model_name: str,
+    model_path: Path,
+    df: pd.DataFrame,
+    input_path: Path,
+    log: Optional[LogCallback] = None,
+):
+    model = load_model(model_path, log)
+    X = prepare_features(df, model, log)
     predictions = model.predict(X)
     if not set(np.unique(predictions)).issubset({0, 1}):
         raise ValueError("A modell ismeretlen osztalycimket adott vissza.")
@@ -226,74 +218,61 @@ def predict_traffic(model_name, model_path, df, input_path):
 
     benign = int(np.sum(predictions == 0))
     attack = int(np.sum(predictions == 1))
-    print("\n========== EREDMENYEK ==========")
-    print(f"Modell: {model_name}")
-    print(f"Modell fajl: {model_path}")
-    print(f"Osszes forgalmi minta: {len(predictions):,}")
-    print(f"Normal forgalom: {benign:,}")
-    print(f"Tamado forgalom: {attack:,}")
-    print(f"Tamadasok aranya: {attack / len(predictions) * 100:.2f}%")
-    print(f"Eredmenyek mentve: {output_path}")
+    _log(log, "\n========== EREDMÉNYEK ==========\n")
+    _log(log, f"Modell: {model_name}\n")
+    _log(log, f"Modellfájl: {model_path}\n")
+    _log(log, f"Összes forgalmi minta: {len(predictions):,}\n")
+    _log(log, f"Normál forgalom: {benign:,}\n")
+    _log(log, f"Támadó forgalom: {attack:,}\n")
+    _log(log, f"Támadások aránya: {attack / len(predictions) * 100:.2f}%\n")
+    _log(log, f"Eredmények mentve: {output_path}\n")
     return output_df
 
 
-def choose_models():
-    print("\nValaszthato modellek:")
-    for name in MODEL_FILES:
-        print(f"  - {name}")
-    print("  - all (mindharom modell)")
-    while True:
-        selection = input("Hasznalando modell(ek) (vesszovel elvalasztva vagy all) [all]: ").strip().lower() or "all"
-        if selection == "all":
-            return list(MODEL_FILES)
-        selected = [part.strip() for part in selection.split(",") if part.strip()]
-        unknown = [name for name in selected if name not in MODEL_FILES]
-        if selected and not unknown:
-            return list(dict.fromkeys(selected))
-        print(f"Ismeretlen modellnev: {', '.join(unknown) if unknown else selection}")
+def run_detection(
+    input_path: Path,
+    model_paths: Mapping[str, Path],
+    log: Optional[LogCallback] = None,
+) -> tuple[dict[str, pd.DataFrame], list[tuple[str, str]]]:
+    df = load_traffic(input_path, log)
+    results = {}
+    failed = []
 
-
-def collect_model_paths(model_names):
-    paths = {}
-    for name in model_names:
-        paths[name] = prompt_existing_file(
-            f"Add meg a(z) {name} modell .joblib fajljat",
-            default=DEFAULT_MODEL_DIR / MODEL_FILES[name],
-            extensions={".joblib"},
-        )
-    return paths
-
-
-def main():
-    print("\n========== HALOZATI FORGALOM FELISMERES - IDS ==========")
-    input_path = prompt_existing_file("Bemeneti CICFlowMeter CSV eleresi utja", default=INPUT_DIR, extensions={".csv"})
-    selected_models = choose_models()
-    model_paths = collect_model_paths(selected_models)
-    df = load_traffic(input_path)
-
-    successful, failed = [], []
-    for name in selected_models:
+    for name, model_path in model_paths.items():
         try:
-            predict_traffic(name, model_paths[name], df, input_path)
-            successful.append(name)
+            _log(log, f"\n{'=' * 50}\n")
+            _log(log, f"{name} modell futtatása...\n")
+            result = predict_traffic(name, model_path, df, input_path, log)
+            results[name] = result
         except Exception as error:
             failed.append((name, str(error)))
-            print(f"\nHIBA a(z) {name} modell futtatasa kozben: {error}")
+            _log(log, f"HIBA ({name}): {error}\n")
 
-    print("\n========== FUTTATAS OSSZEGZESE ==========")
-    print(f"Sikeres modellek: {', '.join(successful) if successful else 'nincs'}")
+    return results, failed
+
+
+def format_detection_summary(
+    results: Mapping[str, pd.DataFrame],
+    failed: list[tuple[str, str]],
+) -> str:
+    summary_parts = []
+    for name, result in results.items():
+        attacks = int((result["Predicted_Label"] == "ATTACK").sum())
+        benign = int((result["Predicted_Label"] == "BENIGN").sum())
+        rate = attacks / len(result) * 100 if len(result) else 0.0
+        summary_parts.append(
+            f"{name}: {attacks:,} támadás, {benign:,} normál ({rate:.2f}%)"
+        )
+
+    summary = " | ".join(summary_parts)
     if failed:
-        print("Sikertelen modellek:")
-        for name, message in failed:
-            print(f"  - {name}: {message}")
-    print("Program befejezve.")
+        failure_names = ", ".join(name for name, _ in failed)
+        if summary:
+            summary += f" | Hibák: {failure_names}"
+        else:
+            summary = f"Hibák: {failure_names}"
+    return summary
 
 
-if __name__ == "__main__":
-    try:
-        main()
-    except (KeyboardInterrupt, EOFError):
-        print("\nA felhasznalo megszakitotta a programot.")
-    except Exception as error:
-        print(f"\nHIBA: {error}")
-        raise
+def save_predictions(result: pd.DataFrame, output_path: Path) -> None:
+    result.to_csv(output_path, index=False)

@@ -1,0 +1,10 @@
+Programhoz szukseges python konyvtarak:
+
+pandas
+numpy
+scikit-learn
+imbalanced-learn
+joblib
+matplotlib
+seaborn
+pillow

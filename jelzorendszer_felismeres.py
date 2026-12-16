@@ -4,7 +4,7 @@ import joblib
 import numpy as np
 import pandas as pd
 
-INPUT_DIR = Path("captured_traffic/flows.csv")
+INPUT_DIR = Path("captured_traffic/live_capture_20261216_200539.csv")
 DEFAULT_MODEL_DIR = Path("tanulas_eredmenyek")
 OUTPUT_DIR = Path("forgalom_osztalyozas")
 MODEL_FILES = {

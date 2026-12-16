@@ -101,7 +101,7 @@ class IDSApplication(tk.Tk):
         config = ttk.LabelFrame(tab, text="Észlelési beállítások", padding=10)
         config.pack(fill="x")
 
-        self.csv_var = tk.StringVar(value=str(BASE_DIR / "captured_traffic" / "flows.csv"))
+        self.csv_var = tk.StringVar(value=str(BASE_DIR / "captured_traffic" / "live_capture_20261216_200539.csv"))
 
         # CSV kiválasztása
         self._file_row(config, 0, "Forgalmi CSV:", self.csv_var, self._browse_csv)
@@ -249,7 +249,7 @@ class IDSApplication(tk.Tk):
         content.add(left, weight=3)
         content.add(right, weight=2)
 
-        ttk.Label(left, text="Tanítási napló", style="Subheader.TLabel").pack(anchor="w")
+        ttk.Label(left, text="Szöveges napló", style="Subheader.TLabel").pack(anchor="w")
         log_wrap = ttk.Frame(left)
         log_wrap.pack(fill="both", expand=True, pady=(5, 0))
         self.log_text = tk.Text(log_wrap, wrap="word", height=18, state="disabled",
